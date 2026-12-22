@@ -8,31 +8,43 @@ def sel(sig): return k256(sig)[:8]
 def enc_addr(a): return a.lower().replace('0x','').rjust(64,'0')
 def enc_u256(x): return hex(x)[2:].rjust(64,'0') if isinstance(x,int) else x.lower().replace('0x','').rjust(64,'0')
 
-EPS = ['https://ethereum-rpc.publicnode.com','https://eth.llamarpc.com','https://eth.drpc.org','https://1rpc.io/eth','https://cloudflare-eth.com','https://ethereum.blockpi.network/v1/rpc/public']
+EPS = ['https://eth.llamarpc.com','https://eth.drpc.org','https://1rpc.io/eth','https://ethereum.blockpi.network/v1/rpc/public','https://rpc.ankr.com/eth','https://cloudflare-eth.com','https://ethereum-rpc.publicnode.com']
 seq=[0]
-def rpc(ep, method, params, timeout=40):
+def rpc(ep, method, params, timeout=25):
     seq[0]+=1
-    req=urllib.request.Request(ep, data=json.dumps({'jsonrpc':'2.0','id':seq[0],'method':method,'params':params}).encode(), headers={'Content-Type':'application/json','User-Agent':'probe/1.0'})
+    req=urllib.request.Request(ep, data=json.dumps({'jsonrpc':'2.0','id':seq[0],'method':method,'params':params}).encode(), headers={'Content-Type':'application/json','User-Agent':'probe/3.0'})
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
 
-EP=None
+EP=None; LOG_EP=None; LOG_MODE=None
 for ep in EPS:
     try:
-        if rpc(ep,'eth_chainId',[]).get('result')=='0x1': EP=ep; break
+        if rpc(ep,'eth_chainId',[], timeout=15).get('result')=='0x1':
+            if EP is None: EP=ep
     except Exception: pass
-out={'endpoint':EP,'ts':time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
-START=time.time()
-if not EP:
+out={'ts':time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+if EP is None:
     json.dump(out, open('/tmp/out.json','w')); print('no rpc'); sys.exit(1)
-def call(method, params, timeout=40):
+out['endpoint']=EP
+def call(method, params, timeout=25, ep=None):
     try:
-        r=rpc(EP, method, params, timeout)
+        r=rpc(ep or EP, method, params, timeout)
         if 'error' in r: return {'error': r['error']}
         return r.get('result')
     except Exception as e:
         return {'error': str(e)}
 
 latest=int(call('eth_blockNumber',[]),16); out['latest']=latest
+# test eth_getLogs per endpoint on a tiny recent range for CreatePool topic
+_tt=topic('CreatePool(address,address)')
+test={'address':'0xde828fdc3f497f16416d1bb645261c7c6a62dab5','fromBlock':hex(latest-2000),'toBlock':hex(latest),'topics':[_tt]}
+probe_logs={}
+for ep in EPS:
+    r=call('eth_getLogs',[test],timeout=15,ep=ep)
+    probe_logs[ep]=(len(r) if isinstance(r,list) else str(r)[:120])
+    if isinstance(r,list) and LOG_EP is None:
+        LOG_EP=ep; LOG_MODE='rpc'
+out['logs_ep_probe']=probe_logs; out['log_ep']=LOG_EP
+
 ROUTER='0x55084ee0fef03f14a305cd24286359a35d735151'
 FACTORY='0xde828fdc3f497f16416d1bb645261c7c6a62dab5'
 POOL='0xca310b1b942a30ff4b40a5e1b69ab4607ec79bc1'
@@ -47,26 +59,57 @@ for k,tx in TPS.items():
     db[k]=int(r['blockNumber'],16) if isinstance(r,dict) and r.get('blockNumber') else None
 out['deploy_blocks']=db
 
-LOGS=[]
-def _gl(addr, topics, start, end, depth=0):
-    if time.time()-START>420: return []
-    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':topics}], timeout=30)
+def _gl(addr, tp, start, end, depth=0):
+    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':tp}], timeout=25, ep=LOG_EP)
     if isinstance(r,list): return r
-    if end-start < 1000 or depth>4: return []
+    if depth>=3: return {'error': str(r)[:100]}
     mid=(start+end)//2
-    return _gl(addr,topics,start,mid,depth+1)+_gl(addr,topics,mid+1,end,depth+1)
-def getlogs(addr, topics, start, end):
-    # adaptive: try full, then split in 8 slices, then bisect
-    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':topics}], timeout=45)
+    a=_gl(addr,tp,start,mid,depth+1); b=_gl(addr,tp,mid+1,end,depth+1)
+    return a+b if isinstance(a,list) and isinstance(b,list) else {'error':'chunkfail'}
+def getlogs(addr, tp, start, end):
+    if LOG_EP is None or start is None: return {'error':'no log endpoint'}
+    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':tp}], timeout=30, ep=LOG_EP)
     if isinstance(r,list): return r
-    logs=[]; n=8; step=(end-start)//n+1; cur=start
+    logs=[]; n=17; step=(end-start)//n+1; cur=start
     while cur<=end:
         hi=min(cur+step-1,end)
-        logs+=_gl(addr,topics,cur,hi)
-        cur=hi+1
+        rr=_gl(addr,tp,cur,hi)
+        if not isinstance(rr,list): return rr
+        logs+=rr; cur=hi+1
     return logs
 
 print('phase1', flush=True)
+create_logs=getlogs(FACTORY, [topic('CreatePool(address,address)')], db['factory'], latest)
+pools=[]
+for l in create_logs if isinstance(create_logs,list) else []:
+    d=l['data'][2:]
+    pools.append({'pool':'0x'+d[24:64],'operations':'0x'+d[88:128],'block':int(l['blockNumber'],16)})
+out['createpool_count']=len(pools) if isinstance(create_logs,list) else create_logs
+out['pools']=pools[:30]
+
+names=['UpdatePoolAuthorizaton(address,bool)','UpdateXChainPoolAuthorization(address,uint16,bytes32,bool)','UpdateXChainCallerAuthorization(address,uint16,bytes32,bool)','UpdateXChainMessengerAuthorization(address,address,bool)','UpdateXChainMessengerCallerAuthorization(address,address,bool)','UpdateLimitOrderGuardian(address)']
+evout={}
+for n in names:
+    logs=getlogs(ROUTER, [topic(n)], db['router'], latest)
+    items=[]
+    if isinstance(logs,list):
+        for l in logs[:200]:
+            items.append({'tx':l['transactionHash'],'block':int(l['blockNumber'],16),'topics':l['topics'],'data':l['data']})
+        evout[n]={'count':len(logs),'items':items}
+    else:
+        evout[n]=logs
+out['router_events']=evout
+print('phase2 done', {k:(v.get('count') if isinstance(v,dict) else v) for k,v in evout.items()}, flush=True)
+
+msgev={}
+for n in ['WormholeSend(bytes32,uint256,uint256)','WormholeSendFast(bytes32,uint256,uint256)','WormholeReceive(bytes32)']:
+    logs=getlogs(MESSENGER, [topic(n)], db['messenger'], latest)
+    if isinstance(logs,list):
+        msgev[n]={'count':len(logs),'last':[{'block':int(l['blockNumber'],16),'tx':l['transactionHash'],'data':l['data']} for l in logs[-3:]]}
+    else: msgev[n]=logs
+out['messenger_events']=msgev
+print('phase3 done', flush=True)
+
 # 1) CreatePool
 create_logs=getlogs(FACTORY, [topic('CreatePool(address,address)')], db['factory'], latest)
 pools=[]
