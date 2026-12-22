@@ -21,6 +21,7 @@ for ep in EPS:
         if rpc(ep,'eth_chainId',[]).get('result')=='0x1': EP=ep; break
     except Exception: pass
 out={'endpoint':EP,'ts':time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+START=time.time()
 if not EP:
     json.dump(out, open('/tmp/out.json','w')); print('no rpc'); sys.exit(1)
 def call(method, params, timeout=40):
@@ -46,18 +47,26 @@ for k,tx in TPS.items():
     db[k]=int(r['blockNumber'],16) if isinstance(r,dict) and r.get('blockNumber') else None
 out['deploy_blocks']=db
 
-def getlogs(addr, topics, start, end):
-    # try full range, fallback chunks
-    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':topics}], timeout=60)
+LOGS=[]
+def _gl(addr, topics, start, end, depth=0):
+    if time.time()-START>420: return []
+    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':topics}], timeout=30)
     if isinstance(r,list): return r
-    logs=[]; step=20000; cur=start
+    if end-start < 1000 or depth>4: return []
+    mid=(start+end)//2
+    return _gl(addr,topics,start,mid,depth+1)+_gl(addr,topics,mid+1,end,depth+1)
+def getlogs(addr, topics, start, end):
+    # adaptive: try full, then split in 8 slices, then bisect
+    r=call('eth_getLogs',[{'address':addr,'fromBlock':hex(start),'toBlock':hex(end),'topics':topics}], timeout=45)
+    if isinstance(r,list): return r
+    logs=[]; n=8; step=(end-start)//n+1; cur=start
     while cur<=end:
         hi=min(cur+step-1,end)
-        rr=call('eth_getLogs',[{'address':addr,'fromBlock':hex(cur),'toBlock':hex(hi),'topics':topics}], timeout=60)
-        if isinstance(rr,list): logs+=rr
+        logs+=_gl(addr,topics,cur,hi)
         cur=hi+1
     return logs
 
+print('phase1', flush=True)
 # 1) CreatePool
 create_logs=getlogs(FACTORY, [topic('CreatePool(address,address)')], db['factory'], latest)
 pools=[]
@@ -80,6 +89,7 @@ for n in names:
     else:
         evout[n]=logs
 out['router_events']=evout
+print('phase2 done', {k:(v.get('count') if isinstance(v,dict) else v) for k,v in evout.items()}, flush=True)
 
 # 3) Messenger events (counts only + last 3)
 msgev={}
@@ -108,6 +118,7 @@ for p in pools[:20]:
     info['balances']=bals
     poolinfo[a]=info
 out['pool_info']=poolinfo
+print('phase4 done', len(poolinfo), flush=True)
 
 # 5) possible AavePortal + callee auth
 PORTAL='0xfae849108f2a63abe3bab17e21be077d07e7a9a2'
